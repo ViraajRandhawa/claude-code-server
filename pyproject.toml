@@ -1,0 +1,7 @@
+[tool.ruff]
+line-length = 150
+target-version = "py39"
+extend-include = ["bin/ccs", "bin/heavy-run", "tests/fake-claude"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]

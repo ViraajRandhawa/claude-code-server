@@ -1,0 +1,10 @@
+[Unit]
+Description=Claude Code Server: usage check every 2 min
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

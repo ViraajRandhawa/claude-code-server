@@ -1,0 +1,13 @@
+[Unit]
+Description=Claude Code Server: restart every open agent after a reboot
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@CCS@ boot
+# the terminal sessions it starts must outlive this unit
+KillMode=process
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

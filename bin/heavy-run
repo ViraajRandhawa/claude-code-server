@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""heavy-run: run a heavy command (build, test server, bulk job) under one shared lock, with a priority queue and a
+visible holder, so several agents on a small server take turns instead of starving it together.
+
+  heavy-run [--prio high|normal|low] [--owner NAME] [--max-load N] -- cmd args...
+        waits its turn: highest priority first, then arrival order; holds the lock for exactly the command's life
+        (the lock fd is passed to the command, so killing heavy-run does not free it early).
+        --max-load: also wait until load1 < N before taking the lock (default: 2 x CPU count; 0 = off)
+  heavy-run status              holder and queue
+  heavy-yield                   for long low-priority batches, between items: exit 0 = carry on; exit 75 = a
+                                higher-priority job is waiting: finish the item, exit, let it in
+Lock: $HEAVY_LOCK (default $XDG_RUNTIME_DIR/heavy.lock). Plain `flock "$HEAVY_LOCK" cmd` also works.
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+
+LOCK = os.environ.get("HEAVY_LOCK") or os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~"), "heavy.lock")
+QDIR = LOCK.rsplit(".", 1)[0] + ".d"
+HOLDER = LOCK.rsplit(".", 1)[0] + ".holder.json"
+PRIO = {"high": 0, "normal": 1, "low": 2}
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def queue():
+    out = []
+    os.makedirs(QDIR, exist_ok=True)
+    for f in os.listdir(QDIR):
+        try:
+            e = json.load(open(f"{QDIR}/{f}"))
+        except (OSError, ValueError):
+            continue
+        if alive(e.get("pid")):
+            out.append(e)
+        else:
+            try:
+                os.unlink(f"{QDIR}/{f}")
+            except OSError:
+                pass
+    return sorted(out, key=lambda e: (PRIO[e["prio"]], e["since"]))
+
+
+def holder():
+    try:
+        h = json.load(open(HOLDER))
+    except (OSError, ValueError):
+        return None
+    return h if alive(h.get("child")) or alive(h.get("pid")) else None
+
+
+def lock_free():
+    fd = os.open(LOCK, os.O_RDONLY | os.O_CREAT, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def load1():
+    return float(open("/proc/loadavg").read().split()[0])
+
+
+def run(argv):
+    if "--" not in argv:
+        sys.exit(__doc__)
+    i = argv.index("--")
+    opts, cmd = argv[:i], argv[i + 1:]
+    o = dict(prio="normal", owner=os.environ.get("CCS_AGENT") or os.environ.get("USER", "?"), max_load=str(2 * (os.cpu_count() or 1)))
+    for k in range(0, len(opts), 2):
+        if opts[k][2:].replace("-", "_") not in o or k + 1 >= len(opts):
+            sys.exit(f"heavy-run: bad option {opts[k]}")
+        o[opts[k][2:].replace("-", "_")] = opts[k + 1]
+    if o["prio"] not in PRIO or not cmd:
+        sys.exit("heavy-run: --prio high|normal|low, and a command after --")
+    me = dict(pid=os.getpid(), prio=o["prio"], owner=o["owner"], cmd=" ".join(cmd)[:200], since=time.time())
+    qf = f"{QDIR}/{PRIO[o['prio']]}-{me['since']:.3f}-{me['pid']}.json"
+    os.makedirs(QDIR, exist_ok=True)
+    try:
+        os.chmod(QDIR, 0o1777)
+    except OSError:
+        pass
+    json.dump(me, open(qf, "w"))
+    fd = os.open(LOCK, os.O_RDONLY | os.O_CREAT, 0o666)
+    said, maxl = 0, float(o["max_load"])
+    try:
+        while True:
+            q = queue()
+            head = q and q[0]["pid"] == me["pid"]
+            if head and (maxl <= 0 or load1() < maxl):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    pass
+            if time.time() - said > 300:
+                h = holder()
+                why = (f"load {load1():.1f} >= {maxl:g}" if head else
+                       f"{len([e for e in q if e['pid'] != me['pid'] and (PRIO[e['prio']], e['since']) < (PRIO[me['prio']], me['since'])])} ahead")
+                print(f"[heavy-run] waiting ({why}; holder {h['owner'] + ' ' + h['prio'] if h else 'plain flock or none'})",
+                      file=sys.stderr, flush=True)
+                said = time.time()
+            time.sleep(2)
+    finally:
+        try:
+            os.unlink(qf)
+        except OSError:
+            pass
+    p = subprocess.Popen(cmd, pass_fds=(fd,))
+    tmp = f"{HOLDER}.{os.getpid()}"
+    json.dump({**me, "child": p.pid, "got": time.time()}, open(tmp, "w"))
+    os.replace(tmp, HOLDER)
+    try:
+        os.chmod(HOLDER, 0o666)
+    except OSError:
+        pass
+    try:
+        rc = p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+        rc = p.wait()
+    try:
+        if json.load(open(HOLDER)).get("pid") == me["pid"]:
+            os.unlink(HOLDER)
+    except (OSError, ValueError):
+        pass
+    sys.exit(rc)
+
+
+def status():
+    h, q = holder(), queue()
+    if h:
+        print(f"holder: {h['owner']} ({h['prio']}) {(time.time() - h['got']) / 60:.0f} min: {h['cmd'][:100]}")
+    else:
+        print("holder: none" if lock_free() else "holder: unknown (plain flock caller)")
+    for e in q:
+        print(f"  queued: {e['owner']} ({e['prio']}) {(time.time() - e['since']) / 60:.0f} min: {e['cmd'][:100]}")
+    if not q:
+        print("  queue empty")
+
+
+def yield_check():
+    h = holder()
+    mine = PRIO[h["prio"]] if h else PRIO["low"]
+    sys.exit(75 if any(PRIO[e["prio"]] < mine for e in queue()) else 0)
+
+
+if __name__ == "__main__":
+    if os.path.basename(sys.argv[0]) == "heavy-yield":
+        yield_check()
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+    elif a[0] == "status":
+        status()
+    else:
+        run(a)

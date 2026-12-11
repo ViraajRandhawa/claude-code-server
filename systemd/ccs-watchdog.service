@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude Code Server: watchdog (network/API errors, waits, stalls, compaction)
+
+[Service]
+Type=oneshot
+ExecStart=@CCS@ tick watchdog
+TimeoutStartSec=15min
+KillMode=process

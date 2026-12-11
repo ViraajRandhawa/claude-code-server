@@ -1,0 +1,8 @@
+[Unit]
+Description=Claude Code Server: usage check (PAUSE near the limit, wake after the reset)
+
+[Service]
+Type=oneshot
+ExecStart=@CCS@ tick usage
+# a typed message may leave terminal helpers behind; never kill them with the tick
+KillMode=process

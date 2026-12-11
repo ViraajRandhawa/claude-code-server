@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""A stand-in for the `claude` CLI, for tests: no login, no network, no tokens spent.
+
+It draws a prompt like Claude Code's (horizontal rules, a "❯" input line, a status line with "bypass permissions on"
+and "esc to interrupt" while busy), keeps ~/.claude/sessions/<pid>.json up to date (name, sessionId, cwd, status),
+and writes a transcript at ~/.claude/projects/<cwd>/<session id>.jsonl, which is everything ccs reads.
+
+Inputs it understands: /exit; /compact ... (writes a compaction marker); a message containing FAKE_ERROR (the reply
+is an API error); FAKE_TRUST=1 in the environment shows the folder-trust dialog first. Each reply takes FAKE_BUSY_S
+seconds (default 2). CCS_CLAUDE_HOME moves ~/.claude, as it does for ccs.
+"""
+import json
+import os
+import re
+import select
+import signal
+import sys
+import termios
+import time
+import tty
+import uuid
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser(os.environ.get("CCS_CLAUDE_HOME", "~/.claude"))
+BUSY_S = float(os.environ.get("FAKE_BUSY_S", "2"))
+
+
+def arg(flag):
+    a = sys.argv[1:]
+    return a[a.index(flag) + 1] if flag in a and a.index(flag) + 1 < len(a) else None
+
+
+if "--version" in sys.argv:
+    print("0.0.0 (fake claude for tests)")
+    sys.exit(0)
+
+sid = arg("--session-id") or arg("--resume") or str(uuid.uuid4())
+name = arg("--name") or "fake"
+model = arg("--model") or "fake-1"
+cwd = os.getcwd()
+tdir = os.path.join(HOME, "projects", re.sub(r"[^A-Za-z0-9-]", "-", cwd))
+tpath = os.path.join(tdir, f"{sid}.jsonl")
+if arg("--resume") and not os.path.exists(tpath):
+    print(f"No conversation found with session ID: {sid}")
+    sys.exit(1)
+os.makedirs(tdir, exist_ok=True)
+reg = os.path.join(HOME, "sessions", f"{os.getpid()}.json")
+os.makedirs(os.path.dirname(reg), exist_ok=True)
+history, buf, queue, busy_until, pending = [], "", [], 0.0, None
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def set_status(st):
+    tmp = reg + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(dict(pid=os.getpid(), sessionId=sid, cwd=cwd, name=name, status=st, kind="interactive"), f)
+    os.replace(tmp, reg)
+
+
+def record(e):
+    with open(tpath, "a") as f:
+        f.write(json.dumps(e) + "\n")
+
+
+def draw():
+    busy = time.time() < busy_until
+    out = ["\033[2J\033[H"]
+    for h in history[-30:]:
+        out.append(h[:190] + "\r\n")
+    out.append("\r\n" + "─" * 80 + "\r\n")
+    out.append("❯ " + buf + "\r\n")
+    out.append("─" * 80 + "\r\n")
+    out.append("  ⏵⏵ bypass permissions on (shift+tab to cycle)" + (" · esc to interrupt" if busy else ""))
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+def trust():
+    """Claude Code's folder-trust dialog: cursor on 'No, exit' until Down is pressed."""
+    sel = 1
+    while True:
+        lines = ["Quick safety check: Is this a project you created or one you trust?", "",
+                 ("❯ " if sel == 0 else "  ") + "1. Yes, I trust this folder",
+                 ("❯ " if sel == 1 else "  ") + "2. No, exit"]
+        sys.stdout.write("\033[2J\033[H" + "\r\n".join(lines))
+        sys.stdout.flush()
+        k = os.read(0, 16)
+        if k in (b"\033[B", b"\033[A"):
+            sel = 1 - sel
+        elif k in (b"\r", b"\n"):
+            if sel == 1:
+                sys.exit(1)
+            return
+
+
+def start_turn(text):
+    global busy_until, pending
+    history.append(f"❯ {text}")
+    if text.startswith("/compact"):
+        record(dict(type="system", subtype="compact_boundary", timestamp=now(), compactMetadata={"postTokens": 1234}))
+        history.append("⎿ Compacted")
+        return
+    record(dict(type="user", timestamp=now(), message={"role": "user", "content": text}))
+    busy_until, pending = time.time() + BUSY_S, text
+    set_status("busy")
+
+
+def finish_turn():
+    global pending
+    text = pending
+    pending = None
+    if "FAKE_ERROR" in text:
+        record(dict(type="assistant", isApiErrorMessage=True, error="server_error", timestamp=now(),
+                    message={"role": "assistant", "content": [{"type": "text", "text": "API Error: 500 fake"}]}))
+        history.append("⏺ API Error: 500 fake")
+    else:
+        reply = f"ok: {text[:120]}"
+        record(dict(type="assistant", timestamp=now(), message={
+            "role": "assistant", "model": f"claude-{model}", "content": [{"type": "text", "text": reply}],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 1000 + 10 * len(history), "cache_creation_input_tokens": 0}}))
+        history.append(f"⏺ {reply}")
+    set_status("idle")
+
+
+def bye(*_):
+    try:
+        os.unlink(reg)
+    except OSError:
+        pass
+    os._exit(0)
+
+
+def main():
+    global buf
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGHUP, bye)
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    try:
+        if os.environ.get("FAKE_TRUST") == "1":
+            trust()
+        set_status("idle")
+        draw()
+        while True:
+            r, _, _ = select.select([fd], [], [], 0.3)
+            if pending is not None and time.time() >= busy_until:
+                finish_turn()
+            if pending is None and queue:
+                start_turn(queue.pop(0))
+            if r:
+                data = re.sub(r"\x1b\[[0-9;?]*[A-Za-z~]|\x1b", "", os.read(fd, 4096).decode(errors="ignore"))
+                for ch in data:
+                    if ch in "\r\n":
+                        text = buf.strip()
+                        buf = ""
+                        if text == "/exit":
+                            return
+                        if text:
+                            queue.append(text)
+                    elif ch == "\x7f":
+                        buf = buf[:-1]
+                    elif ch == "\x03":
+                        return
+                    elif ch >= " ":
+                        buf += ch
+                if pending is None and queue:
+                    start_turn(queue.pop(0))
+            draw()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        try:
+            os.unlink(reg)
+        except OSError:
+            pass
+
+
+main()
